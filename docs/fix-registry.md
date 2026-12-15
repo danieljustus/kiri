@@ -13,7 +13,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
-### Guest kernel: a `chown` on a macOS bind mount outlives the VM (unreleased)
+### #1443 Guest kernel: a `chown` on a macOS bind mount outlives the VM (unreleased)
 - Fixes: #1442 (Apple's virtiofs server accepts a chown without storing it; patches 0009 and 0015 kept the owner on the guest inode, in the VM's memory only. After a VM restart every chowned file was the caller's again: root saw `0:0`, a file chowned and `chmod 600` was readable by every user, and images that fix ownership at start (the postgres entrypoint's `find ! -user postgres -exec chown`, paperless-ngx, linuxserver.io images) chowned their whole bind-mounted tree on every boot, tens of thousands of FUSE requests that slowed every bind mount in the VM for minutes. Patch 0019 also stores the owner as `uid:gid` in the Mac file's `trusted.kiri.owner` extended attribute and reads it back once per inode, on its first stat, permission check or setattr, when the inode holds no owner of its own; an RCU path walk falls back to ref-walk for that one lookup. `trusted.*` needs `CAP_SYS_ADMIN` in the VM, so an unprivileged container can't name its own owner, and `listxattr` in the VM leaves the name out so `cp -a`, `tar --xattrs` and `rsync -X` don't copy it. Volumes without extended attributes keep the owner in memory, as before)
 - Caused: none known
 - Caused by: #902 (patch 0009 kept the owner in guest memory only)
