@@ -1388,6 +1388,41 @@ only mac t bind-chown-after-evict "kept=10001:10001/600 other=denied later=10001
   rm -rf "$BIND/ev"
   echo "${out}later=$later new=$new"
 '
+# That chown outlives the VM: it is kept on the Mac as the file's
+# trusted.kiri.owner attribute and read back after Kiri stops and starts the
+# VM, where every inode is new (a new boot_id shows the restart). Before, root
+# saw 0:0 and every user could read the chmod 600 file (guest/kernel/patches/
+# 0019, #1442).
+only mac t bind-chown-kept-on-mac "mac=10001:10001 restarted=yes after=10001:10001/600 other=denied" env D="$D" BIND="$BIND" SQ="$SOCK" bash -c '
+  POST="curl -s -o /dev/null --unix-socket $SQ -X POST"
+  mkdir -p "$BIND/km"
+  b1=$($D run --rm -v "$BIND/km:/w" alpine sh -c "echo hi > /w/f; chown 10001:10001 /w/f; chmod 600 /w/f; cat /proc/sys/kernel/random/boot_id")
+  mac=$(xattr -p trusted.kiri.owner "$BIND/km/f" 2>&1)
+  $POST http://d/kiri/stop; $POST http://d/kiri/wake
+  set -- $($D run --rm -v "$BIND/km:/w" alpine sh -c "
+    adduser -D -u 10002 other; cat /proc/sys/kernel/random/boot_id; stat -c %u:%g/%a /w/f
+    su other -c \"cat /w/f\" >/dev/null 2>&1 && echo read || echo denied")
+  [ -n "$b1" ] && [ "$b1" != "${1:-}" ] && restarted=yes || restarted=no
+  rm -rf "$BIND/km"
+  echo "mac=$mac restarted=$restarted after=${2:-} other=${3:-}"
+'
+# The owner attribute is Kiri's own: a file's first use in the VM reads one
+# set on the Mac, listings in the VM leave its name out (cp -a and tar
+# --xattrs would fail to copy it), and a container without CAP_SYS_ADMIN
+# can't set it to name its own owner (#1442).
+only mac t bind-chown-owner-attr "read=10003:10003 hidden=yes set=denied" env D="$D" BIND="$BIND" bash -c '
+  mkdir -p "$BIND/ka"; echo sec > "$BIND/ka/g"; xattr -w trusted.kiri.owner 10003:10003 "$BIND/ka/g"
+  out=$($D run --rm -v "$BIND/ka:/w" python:3.13-alpine python3 -c "
+import os
+st = os.stat(\"/w/g\")
+print(\"read=%d:%d\" % (st.st_uid, st.st_gid), \"hidden=\" + (\"no\" if \"trusted.kiri.owner\" in os.listxattr(\"/w/g\") else \"yes\"), end=\" \")
+try:
+    os.setxattr(\"/w/g\", \"trusted.kiri.owner\", b\"0:0\"); print(\"set=allowed\")
+except PermissionError:
+    print(\"set=denied\")")
+  rm -rf "$BIND/ka"
+  echo "$out"
+'
 # On an exFAT volume, opening an existing file with O_TRUNC overwrites it: it
 # used to empty the file and then fail with ESTALE (guest/kernel/patches/0012,
 # #1185). The volume is a RAM disk. Apple's virtiofs server keeps files on it

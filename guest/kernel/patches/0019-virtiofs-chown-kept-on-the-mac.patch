@@ -1,0 +1,229 @@
+# Header: A chown on a macOS bind mount outlives the VM (#1442). Apple's
+# virtiofs server accepts a chown without storing it, so 0009 keeps the owner
+# on the guest inode and 0015 keeps that inode alive. Both live in the VM's
+# memory: after a VM restart every file a container chowned is the caller's
+# again (root sees 0:0), and images that fix ownership at start (postgres,
+# paperless-ngx, linuxserver.io) chown their whole bind-mounted tree on every
+# boot. A chown now also stores "uid:gid" in the file's trusted.kiri.owner
+# extended attribute on the Mac. An inode without an owner of its own reads
+# that attribute once, on its first stat, permission check or setattr (an
+# RCU path walk falls back to ref-walk for it). trusted.* needs CAP_SYS_ADMIN,
+# so an unprivileged container can't set its own owner, and listxattr in the
+# VM leaves the name out so cp -a, tar --xattrs and rsync -X don't try to copy
+# it. A file the VM itself creates has no owner on the Mac yet, so it isn't
+# asked. Volumes without extended attributes keep the owner in memory, as before.
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -761,6 +761,7 @@
+ 		goto out_err;
+ 	}
+ 	kfree(forget);
++	fuse_chown_created(inode);
+ 	d_instantiate(entry, inode);
+ 	entry->d_time = epoch;
+ 	fuse_change_entry_timeout(entry, &outentry);
+@@ -895,6 +896,8 @@
+ 		return ERR_PTR(-ENOMEM);
+ 	}
+ 	kfree(forget);
++	if (args->opcode != FUSE_LINK)
++		fuse_chown_created(inode);
+ 
+ 	d_drop(entry);
+ 	d = d_splice_alias(inode, entry);
+@@ -1420,6 +1423,8 @@
+ 	u32 cache_mask = fuse_get_cache_mask(inode);
+ 
+ 
++	fuse_chown_load(inode);
++
+ 	/* FUSE only supports basic stats and possibly btime */
+ 	request_mask &= STATX_BASIC_STATS | STATX_BTIME;
+ retry:
+@@ -1742,6 +1747,11 @@
+ 	}
+ 
+ 	if (fc->default_permissions) {
++		if (!fuse_chown_loaded(inode)) {
++			if (mask & MAY_NOT_BLOCK)
++				return -ECHILD;
++			fuse_chown_load(inode);
++		}
+ 		err = fc->caller_owner ?
+ 			fuse_caller_permission(idmap, inode, mask) :
+ 			generic_permission(idmap, inode, mask);
+@@ -2191,6 +2201,7 @@
+ 	if (!fc->default_permissions)
+ 		attr->ia_valid |= ATTR_FORCE;
+ 	else if (fc->caller_owner && !(attr->ia_valid & ATTR_FORCE)) {
++		fuse_chown_load(inode);
+ 		err = fuse_caller_setattr_check(idmap, inode, attr);
+ 		if (err)
+ 			return err;
+@@ -2390,8 +2401,11 @@
+ out:
+ 	if (fault_blocked)
+ 		filemap_invalidate_unlock(mapping);
+-	if (set_uid || set_gid)
++	if (set_uid || set_gid) {
++		set_bit(FUSE_I_CHOWN_LOADED, &fi->state);
++		fuse_chown_store(inode);
+ 		fuse_chown_pin(inode);
++	}
+ 
+ 	return 0;
+ 
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -253,6 +253,8 @@
+ 	FUSE_I_CHOWN_PINNED,
+ 	/* Host replaced or removed this file; DELETE_SELF already raised (#1073) */
+ 	FUSE_I_REPLACED,
++	/* Owner kept on the Mac was looked up (or there is none to look up) */
++	FUSE_I_CHOWN_LOADED,
+ };
+ 
+ struct fuse_conn;
+@@ -1389,6 +1391,29 @@
+ void fuse_chown_pin(struct inode *inode);
+ void fuse_chown_unpin(struct inode *inode);
+ void fuse_chown_unpin_all(struct super_block *sb);
++
++/*
++ * A chown on a caller_owner mount is also kept on the Mac, as this extended
++ * attribute ("uid:gid"), so it outlives the VM. trusted.* needs
++ * CAP_SYS_ADMIN, so an unprivileged container can't name its own owner.
++ */
++#define FUSE_CHOWN_XATTR "trusted.kiri.owner"
++void fuse_chown_store(struct inode *inode);
++void fuse_chown_load(struct inode *inode);
++
++/* A file this VM just made on the Mac has no owner kept there yet. */
++static inline void fuse_chown_created(struct inode *inode)
++{
++	if (get_fuse_conn(inode)->caller_owner &&
++	    READ_ONCE(get_fuse_inode(inode)->nlookup) == 1)
++		set_bit(FUSE_I_CHOWN_LOADED, &get_fuse_inode(inode)->state);
++}
++
++static inline bool fuse_chown_loaded(struct inode *inode)
++{
++	return !get_fuse_conn(inode)->caller_owner ||
++	       test_bit(FUSE_I_CHOWN_LOADED, &get_fuse_inode(inode)->state);
++}
+ void fuse_notify_replaced(struct inode *inode, struct dentry *entry);
+ 
+ void fuse_flush_writepages(struct inode *inode);
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -176,6 +176,73 @@
+ 		ihold(inode);
+ }
+ 
++/* Keeps the recorded owner on the Mac. Without extended attributes there
++ * (exFAT, some network volumes) the owner stays in the VM only, as before. */
++void fuse_chown_store(struct inode *inode)
++{
++	struct fuse_conn *fc = get_fuse_conn(inode);
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	kuid_t kuid;
++	kgid_t kgid;
++	char val[24];
++	int len;
++
++	if (!fc->caller_owner || !fuse_inode_chown_uid(fi, &kuid) ||
++	    !fuse_inode_chown_gid(fi, &kgid))
++		return;
++	len = snprintf(val, sizeof(val), "%u:%u",
++		       from_kuid(fc->user_ns, kuid), from_kgid(fc->user_ns, kgid));
++	fuse_setxattr(inode, FUSE_CHOWN_XATTR, val, len, 0, 0);
++}
++
++/*
++ * Reads the owner a chown kept on the Mac, once per inode: after a VM
++ * restart, or when the server's node for the file is new, the guest inode
++ * holds no owner of its own. Files nobody chowned have no such attribute and
++ * keep the caller as their owner.
++ */
++void fuse_chown_load(struct inode *inode)
++{
++	struct fuse_conn *fc = get_fuse_conn(inode);
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	unsigned int uid, gid;
++	kuid_t kuid;
++	kgid_t kgid;
++	char val[24];
++	ssize_t len;
++
++	if (fuse_chown_loaded(inode))
++		return;
++	if (test_bit(FUSE_I_CHOWN_UID, &fi->state) || fc->no_getxattr) {
++		set_bit(FUSE_I_CHOWN_LOADED, &fi->state);
++		return;
++	}
++	len = fuse_getxattr(inode, FUSE_CHOWN_XATTR, val, sizeof(val) - 1);
++	/* Try again on the next use. */
++	if (len == -EINTR || len == -ENOMEM)
++		return;
++	if (len > 0) {
++		val[len] = '\0';
++		if (sscanf(val, "%u:%u", &uid, &gid) == 2) {
++			kuid = make_kuid(fc->user_ns, uid);
++			kgid = make_kgid(fc->user_ns, gid);
++			spin_lock(&fi->lock);
++			if (uid_valid(kuid) && gid_valid(kgid) &&
++			    !test_bit(FUSE_I_CHOWN_UID, &fi->state)) {
++				WRITE_ONCE(fi->chown_uid, kuid);
++				WRITE_ONCE(fi->chown_gid, kgid);
++				smp_wmb();
++				set_bit(FUSE_I_CHOWN_UID, &fi->state);
++				set_bit(FUSE_I_CHOWN_GID, &fi->state);
++				inode->i_uid = kuid;
++				inode->i_gid = kgid;
++			}
++			spin_unlock(&fi->lock);
++		}
++	}
++	set_bit(FUSE_I_CHOWN_LOADED, &fi->state);
++}
++
+ /* The caller holds a reference of its own. */
+ void fuse_chown_unpin(struct inode *inode)
+ {
+--- a/fs/fuse/xattr.c
++++ b/fs/fuse/xattr.c
+@@ -106,6 +106,25 @@
+ 	return origsize;
+ }
+ 
++/* Kiri's owner attribute is not the container's: tools that copy every
++ * attribute (cp -a, tar --xattrs, rsync -X) would fail to set it elsewhere. */
++static ssize_t fuse_hide_chown_xattr(char *list, size_t size)
++{
++	size_t len = sizeof(FUSE_CHOWN_XATTR);
++	char *p = list;
++
++	while (p < list + size) {
++		size_t this = strnlen(p, list + size - p) + 1;
++
++		if (this == len && !memcmp(p, FUSE_CHOWN_XATTR, len)) {
++			memmove(p, p + len, list + size - p - len);
++			return size - len;
++		}
++		p += this;
++	}
++	return size;
++}
++
+ ssize_t fuse_listxattr(struct dentry *entry, char *list, size_t size)
+ {
+ 	struct inode *inode = d_inode(entry);
+@@ -146,6 +165,8 @@
+ 		ret = min_t(size_t, outarg.size, XATTR_LIST_MAX);
+ 	if (ret > 0 && size)
+ 		ret = fuse_verify_xattr_list(list, ret);
++	if (ret > 0 && size && fm->fc->caller_owner)
++		ret = fuse_hide_chown_xattr(list, ret);
+ 	if (ret == -ENOSYS) {
+ 		fm->fc->no_listxattr = 1;
+ 		ret = -EOPNOTSUPP;
